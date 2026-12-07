@@ -7,10 +7,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+#define ADVERTISING_ACCESS_ADDRESS 0x8e89bed6u
+
 static bool address_valid(uint32_t aa)
 {
-    if (aa == 0x8e89bed6u) return true;
-    uint32_t difference = aa ^ 0x8e89bed6u;
+    if (aa == ADVERTISING_ACCESS_ADDRESS) return true;
+    uint32_t difference = aa ^ ADVERTISING_ACCESS_ADDRESS;
     if (!(difference & (difference - 1))) return false;
     unsigned transitions = 0, last = aa & 1, run = 1, upper = 0;
     for (unsigned i = 1; i < 32; i++) {
@@ -20,6 +22,25 @@ static bool address_valid(uint32_t aa)
         last = bit;
     }
     return aa != (aa & 255u) * 0x01010101u && transitions <= 24 && upper >= 2;
+}
+
+/* AGC can settle partway through the preamble. The advertising access
+ * address supplies 32 more known symbols from which to estimate the FSK
+ * decision threshold. Only a matching advertising CRC can confirm this fit. */
+static bool fit_advertising_address(const int16_t *symbols, int *center)
+{
+    int low_max = INT16_MIN, high_min = INT16_MAX;
+    for (unsigned k = 0; k < 32; ++k) {
+        const int value = symbols[k * 4];
+        if ((ADVERTISING_ACCESS_ADDRESS >> k) & 1u) {
+            if (value < high_min) high_min = value;
+        } else {
+            if (value > low_max) low_max = value;
+        }
+        if (low_max >= high_min) return false;
+    }
+    *center = (low_max + high_min) / 2;
+    return abs(*center) <= 400;
 }
 
 bool epd_ble_qualify(const uint32_t *iq, unsigned capacity, unsigned offset,
@@ -86,16 +107,22 @@ bool epd_ble_qualify(const uint32_t *iq, unsigned capacity, unsigned offset,
         }
         int center = sx / (int)preamble, amplitude = xy / (int)preamble;
         int variance = xx / (int)preamble - center * center;
-        if (abs(center) > 400 || abs(amplitude) < 80 || abs(amplitude) > 600 ||
-            variance <= 0 || (int64_t)amplitude * amplitude * 100 < (int64_t)variance * 90) continue;
+        bool preamble_valid = abs(center) <= 400 && abs(amplitude) >= 80 &&
+            abs(amplitude) <= 600 && variance > 0 &&
+            (int64_t)amplitude * amplitude * 100 >= (int64_t)variance * 90;
         unsigned begin = start + preamble * 4;
         uint32_t aa = 0;
-        for (unsigned bit = 0; bit < 32; bit++)
-            if (work[begin + bit * 4] > center) aa |= 1u << bit;
-        if ((aa & 1) != (unsigned)(amplitude < 0) || !address_valid(aa)) continue;
+        if (preamble_valid) {
+            for (unsigned bit = 0; bit < 32; bit++)
+                if (work[begin + bit * 4] > center) aa |= 1u << bit;
+            if ((aa & 1) != (unsigned)(amplitude < 0) || !address_valid(aa)) continue;
+        } else {
+            if (!fit_advertising_address(work + begin, &center)) continue;
+            aa = ADVERTISING_ACCESS_ADDRESS;
+        }
         uint8_t pdu[261];
         unsigned whitening = channel | 64, size = 2, bytes = 0;
-        bool advertising = aa == 0x8e89bed6u;
+        bool advertising = aa == ADVERTISING_ACCESS_ADDRESS;
         while (bytes < size + 3) {
             if (begin + (32 + (bytes + 1) * 8) * 4 >= count) break;
             unsigned value = 0;
@@ -120,6 +147,7 @@ bool epd_ble_qualify(const uint32_t *iq, unsigned capacity, unsigned offset,
                 crc = (crc >> 1) ^ (((crc ^ (pdu[byte] >> bit)) & 1) ? 0xda6000 : 0);
         bool verified = advertising && crc == received_crc;
         if (!verified) {
+            if (!preamble_valid) continue;
             /* Retain identifiable BLE waveforms for cross-antenna recovery,
              * without labeling an unknown or failed CRC as valid. */
             unsigned n = 32 + (size + 3) * 8;

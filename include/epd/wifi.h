@@ -5,15 +5,37 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Common contract: input samples are read-only. Workspaces must have at least
+ * epd_wifi_qualify_workspace_size() bytes and malloc-compatible alignment.
+ * Do not share a workspace between concurrent calls or overlap it with input
+ * or output. No pointer is retained after a call. A false return means no valid
+ * result; packet contents must then be ignored. Success does not imply FCS.
+ * Raw input capacity/length is at most 16384 sample words. Offsets and lengths
+ * are in sample words, not bytes; circular offset must be less than capacity.
+ * Contiguous-input functions use words as both buffer length and capacity. */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 enum {
     EPD_WIFI_PHY_OFDM = 0,
     EPD_WIFI_PHY_DSSS = 1,
     EPD_WIFI_PHY_HT = 2,
-    EPD_WIFI_PHY_EXTENDED_OFDM = 3
+    EPD_WIFI_PHY_EXTENDED_OFDM = 3,
+    EPD_WIFI_PHY_HE_SU = 4
 };
 
 /* Offsets refer to the supplied, chronologically ordered capture window.
- * A decoded MAC prefix is distinct from a checked and valid whole-frame FCS. */
+ * UINT16_MAX means an unavailable frame/training offset. training_words=0
+ * means no training was established. cfo_hz is in Hz; duration_us in us;
+ * rate_half_mbps is in units of 0.5 Mbps. Only prefix_length bytes of prefix
+ * are meaningful; transmitter requires mac_valid. crc_valid requires
+ * crc_checked. A decoded prefix does not imply a verified whole-frame FCS.
+ * HE_SU returns the 52 HE-SIG-A bits in seven prefix bytes, LSB first (the
+ * final four padding bits are zero). mcs/stbc describe HE, length_bytes and
+ * rate_half_mbps are zero, and duration_us is the legacy protection duration.
+ * HE-SIG-A CRC validation does not set the payload crc_checked/crc_valid. */
 typedef struct {
     uint16_t frame_start, training_start, training_words, length_bytes;
     uint16_t duration_us;
@@ -42,7 +64,8 @@ bool epd_wifi_qualify_native(const uint32_t *samples, uint32_t words, bool dsss,
 bool epd_wifi_qualify_ofdm_training(const uint32_t *samples, uint32_t words,
                                        void *scratch, epd_wifi_packet_t *packet);
 
-/* Validate HT-SIG/repeated L-SIG without decoding a legacy MAC payload. */
+/* Validate HT-SIG, repeated L-SIG and HE SU HE-SIG-A without decoding a
+ * legacy MAC payload. Truncated/unsupported HE remains EXTENDED_OFDM. */
 bool epd_wifi_qualify_extended_header(const uint32_t *samples, uint32_t words,
                                          void *scratch, epd_wifi_packet_t *packet);
 
@@ -65,3 +88,19 @@ unsigned epd_wifi_dsss_symbols(const uint32_t *samples, unsigned words, unsigned
  * (native_dsss alone relies on the modem's packet verdict). */
 bool epd_wifi_qualify_dsss_training(const uint32_t *samples, unsigned words, int hint,
                                   void *scratch, epd_wifi_packet_t *packet);
+
+/* Decode associated, equalized OFDM symbols without re-quantizing into IQ.
+ * Each symbol has 64 FFT-order triples (real, imaginary, inverse noise variance).
+ * The first symbol is L-SIG, followed by the consecutive 80-sample legacy
+ * symbols (including HT-SIG when present). Pilots retain their transmitted
+ * polarity; residual common phase is tracked by the decoder. Zero weight is
+ * an erasure. All triples must be finite; |real| and |imaginary| <= 1e6.
+ * Relative weights share one scale across the whole packet. This API validates
+ * headers/FCS but supplies no training, timing or CFO evidence. */
+#define EPD_WIFI_OFDM_MAX_SYMBOLS 200u
+bool epd_wifi_decode_ofdm(const float *symbols, unsigned count, void *workspace,
+                          epd_wifi_packet_t *packet);
+
+#ifdef __cplusplus
+}
+#endif

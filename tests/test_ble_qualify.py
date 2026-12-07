@@ -64,6 +64,16 @@ class AdmissionTests(unittest.TestCase):
                     ok,p=self.admit(z,rate,phy,offset=offset)
                     self.assertTrue(ok,(rate,phy,offset));self.assertTrue(p.valid);self.assertTrue(p.identity)
                     self.assertEqual(bytes(p.prefix[:p.length]),pdu)
+    def test_gain_settles_after_preamble(self):
+        for rate,phy in [(4_000_000,0),(8_000_000,1)]:
+            for bad in [False,True]:
+                z,pdu=waveform(rate,phy,bad=bad,cfo=65_000)
+                # Erase the preamble up to the first access-address symbol.
+                end=int(rate*32e-6)+(4+(16 if phy else 8))*4
+                z[:end]=0
+                ok,p=self.admit(z,rate,phy)
+                self.assertEqual(bool(ok and p.valid),not bad)
+                if not bad:self.assertEqual(bytes(p.prefix[:p.length]),pdu)
     def test_arbitrary_addresses_and_whitening(self):
         for aa in [0x12345678,0xd3a5c79b,0x71f26c84,0x9b58d2e7]:
             for channel in [0,19,37,39]:

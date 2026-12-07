@@ -18,6 +18,8 @@ typedef struct {
 } channel_t;
 typedef struct {
     bool native_header_only, extended_only;
+    const float *ofdm_soft;
+    float ofdm_weight_scale;
     unsigned dsss_payload_start;
     bool dsss_pbcc;
     int16_t i[MAX_WORDS], q[MAX_WORDS];
@@ -164,13 +166,22 @@ static void deinterleave(const int16_t *in, int16_t *out, unsigned cbps, unsigne
 
 static void equalized(workspace_t *w, unsigned start, unsigned origin, float omega,
                       const channel_t *channel, unsigned pilot_index, cf *out, float *weights) {
-    symbol(w, start, origin, omega, out);
+    if (w->ofdm_soft) {
+        unsigned index = (start-origin-144)/80;
+        const float *input = w->ofdm_soft + index*64*3;
+        for (unsigned k = 0; k < 64; k++) {
+            out[k] = (cf){input[k*3], input[k*3+1]};
+            weights[k] = input[k*3+2]*w->ofdm_weight_scale;
+        }
+    } else {
+        symbol(w, start, origin, omega, out);
+        for (unsigned k = 0; k < 64; k++) {
+            weights[k] = channel->weights[k];
+            out[k] = mul(out[k], channel->inverse[k]);
+        }
+    }
     const int pilots[4] = {-21, -7, 7, 21};
     cf pilot = {0, 0};
-    for (unsigned k = 0; k < 64; k++) {
-        weights[k] = channel->weights[k];
-        out[k] = mul(out[k], channel->inverse[k]);
-    }
     for (unsigned n = 0; n < 4; n++) {
         unsigned bin = (pilots[n] + 64) % 64;
         cf value = out[bin];
@@ -342,31 +353,138 @@ static void legacy_prefix(workspace_t *w, unsigned count, unsigned t, float omeg
     prefix(packet, payload, bytes, complete && bytes == packet->length_bytes);
 }
 
+/* A complete failed payload may be dominated by colored interference.
+ * Estimate each tone's noise from the difference of the two repeated L-LTFs.
+ * One difference is a noisy estimate: retain the band-average floor instead
+ * of promoting tones whose difference happened to be small. Successful and
+ * truncated decodes keep the original fast path and evidence unchanged. */
+static void legacy_noise_retry(workspace_t *w, unsigned count, unsigned t, float omega,
+                               channel_t *channel, epd_wifi_packet_t *packet) {
+    if (w->ofdm_soft || !packet->crc_checked || packet->crc_valid) return;
+    cf first[64], second[64];
+    float noise[64], mean = 0;
+    unsigned active = 0;
+    symbol(w, t, t, omega, first);
+    symbol(w, t + 64, t, omega, second);
+    for (unsigned k = 0; k < 64; k++) {
+        noise[k] = .5f * power((cf){first[k].r-second[k].r, first[k].i-second[k].i});
+        if (wifi_ltf_sign[(k+32)%64]) { mean += noise[k]; active++; }
+    }
+    mean = fmaxf(64.0f / 6, mean / active);
+    float maximum = 1e-20f;
+    for (unsigned k = 0; k < 64; k++) {
+        channel->weights[k] *= mean / fmaxf(mean, noise[k]);
+        maximum = fmaxf(maximum, channel->weights[k]);
+    }
+    for (unsigned k = 0; k < 64; k++) channel->weights[k] /= maximum;
+    epd_wifi_packet_t retry = *packet;
+    legacy_prefix(w, count, t, omega, channel, &retry);
+    // Preserve the original header, timing and failure verdict unless the
+    // complete payload passes its own CRC. No extra header search is made.
+    if (retry.crc_checked && retry.crc_valid) *packet = retry;
+}
+
+/* HE-SIG-A uses 52 data tones, the 13-column BCC interleaver and the
+ * first four transmitted bits of the HT CRC generator (42 protected bits).
+ * Keep an unverified/truncated repeated L-SIG as EXTENDED_OFDM. */
+static bool he_su_header(workspace_t *w, unsigned count, unsigned t, float omega,
+                         channel_t channel, epd_wifi_packet_t *p) {
+    if (p->rate_half_mbps != 12 || p->length_bytes % 3 != 1 || t + 448 > count)
+        return false;
+    cf bins[64];
+    float weights[64];
+    if (!w->ofdm_soft) {
+        /* L-LTF has no edge tones. HE L-SIG and RL-SIG supply them; use
+         * RL-SIG here to retain the phase reference closest to HE-SIG-A. */
+        symbol(w, t + 224, t, omega, bins);
+        static const int edge[4] = {-28, -27, 27, 28};
+        float maximum = 1;
+        cf ltf[64];
+        symbol(w, t, t, omega, ltf);
+        for (int k = -26; k <= 26; k++)
+            if (k) maximum = fmaxf(maximum, power(ltf[(k + 64) % 64]));
+        for (unsigned j = 0; j < 4; j++) {
+            unsigned k = (edge[j] + 64) % 64;
+            float sign = j == 3 ? 1 : -1;
+            cf h = {bins[k].r * sign, bins[k].i * sign};
+            float energy = power(h);
+            channel.weights[k] = energy / maximum;
+            channel.inverse[k] = (cf){h.r / fmaxf(energy, 1), -h.i / fmaxf(energy, 1)};
+        }
+    }
+    float real_energy = 0, imag_energy = 0;
+    for (unsigned s = 0; s < 2; s++) {
+        equalized(w, t + 304 + s * 80, t, omega, &channel, s + 2, bins, weights);
+        unsigned j = 0;
+        for (int k = -28; k <= 28; k++) {
+            if (!k || k == -21 || k == -7 || k == 7 || k == 21) continue;
+            unsigned b = (k + 64) % 64;
+            real_energy += bins[b].r * bins[b].r * weights[b];
+            imag_energy += bins[b].i * bins[b].i * weights[b];
+            w->llr[52 * s + 13 * (j % 4) + j / 4] = soft_limit(bins[b].r * weights[b] * 1024);
+            j++;
+        }
+    }
+    viterbi(w, 52, true);
+    unsigned crc = 255;
+    for (unsigned n = 0; n < 42; n++) {
+        unsigned feedback = ((crc >> 7) & 1) ^ w->bits[n];
+        crc = ((crc << 1) & 255) ^ (feedback ? 7 : 0);
+    }
+    for (unsigned n = 0; n < 4; n++)
+        if (w->bits[42 + n] != (((crc >> (7 - n)) & 1) ^ 1)) return false;
+    /* Format=SU, reserved bits, MCS and terminated trellis. These checks
+     * matter because the four-bit header CRC alone is weak. */
+    if (real_energy <= 2 * imag_energy || !w->bits[0] || !w->bits[14] ||
+        !w->bits[40] || bit_value(w->bits + 3, 4) > 11 || bit_value(w->bits + 46, 6))
+        return false;
+    unsigned mcs = bit_value(w->bits + 3, 4);
+    unsigned nsts = bit_value(w->bits + 23, w->bits[41] ? 2 : 3) + 1;
+    /* DCM=STBC=1 jointly selects 4x LTF / 0.8 us GI, not data STBC/DCM.
+     * Otherwise HE STBC is one data stream over two space-time streams. */
+    bool short_4x = bit_value(w->bits + 21, 2) == 3 && w->bits[7] && w->bits[35];
+    if (!short_4x && ((w->bits[35] && nsts != 2) ||
+        (w->bits[7] && (w->bits[35] || nsts > 2 ||
+                       (mcs != 0 && mcs != 1 && mcs != 3 && mcs != 4))))) return false;
+    p->phy = EPD_WIFI_PHY_HE_SU;
+    p->mcs = mcs;
+    p->stbc = !short_4x && w->bits[35];
+    p->rate_half_mbps = 0;
+    p->duration_us = 20 + 4 * ((p->length_bytes + 5) / 3);
+    p->length_bytes = 0; /* L-SIG LENGTH is duration spoofing, not PSDU bytes. */
+    p->prefix_length = 7;
+    for (unsigned n = 0; n < 6; n++) p->prefix[n] = bit_value(w->bits + 8 * n, 8);
+    p->prefix[6] = bit_value(w->bits + 48, 4);
+    return true;
+}
+
 static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
                         epd_wifi_packet_t *p) {
     if (t + 208 > count)
         return false;
-    channel_t channel;
+    channel_t channel = {0};
     cf second[64], bins[64];
     float weights[64];
     int16_t soft[48];
-    symbol(w, t, t, omega, channel.inverse);
-    symbol(w, t + 64, t, omega, second);
-    float maximum = 1;
-    for (unsigned k = 0; k < 64; k++) {
-        float sign = wifi_ltf_sign[(k + 32) % 64];
-        cf h = {(channel.inverse[k].r + second[k].r) * .5f * sign,
-                (channel.inverse[k].i + second[k].i) * .5f * sign};
-        channel.weights[k] = power(h);
-        if (channel.weights[k] > maximum)
-            maximum = channel.weights[k];
-        float denominator = channel.weights[k] > 1 ? channel.weights[k] : 1;
-        channel.inverse[k] = (cf){h.r / denominator, -h.i / denominator};
+    if (!w->ofdm_soft) {
+        symbol(w, t, t, omega, channel.inverse);
+        symbol(w, t + 64, t, omega, second);
+        float maximum = 1;
+        for (unsigned k = 0; k < 64; k++) {
+            float sign = wifi_ltf_sign[(k + 32) % 64];
+            cf h = {(channel.inverse[k].r + second[k].r) * .5f * sign,
+                    (channel.inverse[k].i + second[k].i) * .5f * sign};
+            channel.weights[k] = power(h);
+            if (channel.weights[k] > maximum)
+                maximum = channel.weights[k];
+            float denominator = channel.weights[k] > 1 ? channel.weights[k] : 1;
+            channel.inverse[k] = (cf){h.r / denominator, -h.i / denominator};
+        }
+        /* Channel inversion is shared by every symbol of this packet. Software
+         * float division is expensive on C61; do it once per subcarrier. */
+        for (unsigned k = 0; k < 64; k++)
+            channel.weights[k] /= maximum;
     }
-    /* Channel inversion is shared by every symbol of this packet. Software
-     * float division is expensive on C61; do it once per subcarrier. */
-    for (unsigned k = 0; k < 64; k++)
-        channel.weights[k] /= maximum;
     equalized(w, t + 144, t, omega, &channel, 0, bins, weights);
     bpsk_soft(bins, weights, false, soft);
     deinterleave(soft, w->llr, 48, 1);
@@ -415,6 +533,7 @@ static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
             /* HE's repeated L-SIG is not a legacy MAC payload. Its common
              * training remains useful even without decoding HE-SIG/payload. */
             p->phy = EPD_WIFI_PHY_EXTENDED_OFDM;
+            he_su_header(w, count, t, omega, channel, p);
             return true;
         }
         float real_energy = 0, rotated_energy = 0;
@@ -447,7 +566,40 @@ static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
     }
     if (w->extended_only) return false;
     legacy_prefix(w, count, t, omega, &channel, p);
+    legacy_noise_retry(w, count, t, omega, &channel, p);
     return true;
+}
+
+/* Equalized OFDM observations are sufficient statistics after MRC under
+ * independent Gaussian branch noise: z=sum(conj(h)y/N)/sum(|h|^2/N), with
+ * inverse variance gamma=sum(|h|^2/N). Preserve gamma through soft decoding
+ * instead of synthesizing IQ with a fictitious unit channel. */
+bool epd_wifi_decode_ofdm(const float *symbols, unsigned count, void *scratch,
+                          epd_wifi_packet_t *packet) {
+    if (!symbols || !scratch || !packet || !count || count > EPD_WIFI_OFDM_MAX_SYMBOLS)
+        return false;
+    *packet = (epd_wifi_packet_t){0};
+    float maximum = 0;
+    for (unsigned n = 0; n < count*64; n++) {
+        float re = symbols[n*3], im = symbols[n*3+1], weight = symbols[n*3+2];
+        if (!isfinite(re) || !isfinite(im) || !isfinite(weight) || weight < 0 ||
+            fabsf(re) > 1e6f || fabsf(im) > 1e6f) return false;
+        if (wifi_ltf_sign[(n%64+32)%64]) maximum = fmaxf(maximum, weight);
+    }
+    if (!(maximum > 0) || !isfinite(1/maximum)) return false;
+    workspace_t *w = scratch;
+    w->ofdm_soft = symbols;
+    w->ofdm_weight_scale = 1/maximum;
+    w->native_header_only = w->extended_only = false;
+    bool valid = ofdm_header(w, 128+count*80, 0, 0, packet);
+    w->ofdm_soft = NULL;
+    // This API decodes already-associated symbols; it does not assert that
+    // an L-LTF, absolute sample origin or CFO was observed in this input.
+    if (valid) {
+        packet->frame_start = packet->training_start = UINT16_MAX;
+        packet->training_words = 0;
+    }
+    return valid;
 }
 
 static float ltf_score(workspace_t *w, unsigned t, int64_t e) {
@@ -929,6 +1081,7 @@ static bool qualify(const uint32_t *ring, uint32_t capacity, uint32_t offset, ui
         words > capacity || words < 128)
         return false;
     workspace_t *w = scratch;
+    w->ofdm_soft = NULL;
     w->native_header_only = native_header_only;
     w->extended_only = extended_only;
     *packet = (epd_wifi_packet_t){0};
@@ -1052,6 +1205,7 @@ bool epd_wifi_qualify_extended_at(const uint32_t *samples, uint32_t words,
     workspace_t *w = scratch;
     unsigned start = training->training_start;
     float omega = training->cfo_hz * (2 * PI / 20000000);
+    w->ofdm_soft = NULL;
     w->native_header_only = false;
     w->extended_only = true;
     for (unsigned n = 0; n < words; n++) {
