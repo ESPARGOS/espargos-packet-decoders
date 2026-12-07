@@ -3,7 +3,10 @@ const fs = require('fs'), path = require('path');
 (async () => {
     const root = path.resolve(process.argv[2]);
     const Decoder = require(path.join(root, 'packet_decoders.js'));
-    const decoder = await Decoder.create({wasmBinary:fs.readFileSync(path.join(root,'epd.wasm'))});
+    const decoder = await Decoder.create({
+        wasmBinary: fs.readFileSync(path.join(root, 'epd.wasm')),
+        locateFile: () => path.join(root, 'intentionally-absent.wasm'),
+    });
     const cases = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
     const results = cases.map(test => {
         const iq = Uint32Array.from(test.iq);
