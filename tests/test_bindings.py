@@ -14,7 +14,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, os.environ.get('EPD_PYTHON_DIR', str(ROOT/'python')))
 from espargos_packet_decoders import wifi, ble, dsss_symbols
-from test_ble_qualify import waveform
+from test_ble_qualify import waveform, packed
+from ble_waveforms import coded_waveform
 from test_wifi_qualify import colored_ofdm_iq
 
 class BindingTests(unittest.TestCase):
@@ -33,13 +34,17 @@ class BindingTests(unittest.TestCase):
         for rate, snr, seed in [(6,8,1), (12,14,4), (24,20,3)]:
             cases.append(dict(kind='wifi', iq=colored_ofdm_iq(rate,snr,seed).tolist(),
                               options={}, name=f'noise-weighted retry {rate}'))
-        for rate in (4_000_000, 8_000_000, 16_000_000):
+        for rate in (4_000_000, 8_000_000, 16_000_000, 32_000_000):
             for phy in (0, 1):
                 if phy == 1 and rate == 4_000_000:
                     continue
                 for bad in (False, True):
                     iq, _ = waveform(rate=rate, phy=phy, bad=bad)
                     cases.append(dict(kind='ble', iq=iq.tolist(), options=dict(sample_rate=rate, phy=phy), name=f'BLE {rate} {phy} bad={bad}'))
+        for coding in (2, 8):
+            z, _ = coded_waveform(coding=coding)
+            for phy in (0, 2):
+                cases.append(dict(kind='ble', iq=packed(z).tolist(), options=dict(phy=phy), name=f'Coded S={coding} PHY {phy}'))
         noise = np.random.default_rng(91).integers(0, 1<<20, 2048, dtype=np.uint32)
         for kind in ['wifi', 'ble']:
             cases.append(dict(kind=kind, iq=noise.tolist(), options={}, name=kind+' noise'))
@@ -73,7 +78,7 @@ class BindingTests(unittest.TestCase):
         for stage in ('unknown', 'constructor', 'toString'):
             with self.assertRaises(ValueError): wifi([0]*512, stage=stage)
         for options in ({'channel': -1}, {'channel': 40}, {'sample_rate': 5000000},
-                        {'phy': 2}, {'phy': 1, 'sample_rate': 4000000}):
+                        {'phy': 3}, {'phy': 1, 'sample_rate': 4000000}):
             with self.assertRaises(ValueError): ble([0]*512, **options)
         with self.assertRaises(TypeError): wifi([0]*512, training_hint=1.5)
         with self.assertRaises(ValueError): wifi([0]*512, training_hint=2**32)
@@ -91,7 +96,7 @@ const assert=require('assert'),D=require(process.argv[1]+'/packet_decoders.js');
  assert.throws(()=>d.wifi(raw,{training_hint:1.5}),RangeError);
  assert.throws(()=>d.wifi(raw,{training_hint:2**32}),RangeError);
  assert.throws(()=>d.wifi(raw,{stage:['full']}),TypeError);
- for(const options of [{channel:-1},{channel:40},{sample_rate:5000000},{phy:2},{phy:1,sample_rate:4000000}])
+ for(const options of [{channel:-1},{channel:40},{sample_rate:5000000},{phy:3},{phy:1,sample_rate:4000000}])
   assert.throws(()=>d.ble(raw,options),RangeError);
  for(const options of [{training:-1},{trainingWords:2**32},{cfo:NaN}])
   assert.throws(()=>d.dsssSymbols(raw,options),RangeError);

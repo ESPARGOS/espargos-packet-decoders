@@ -23,8 +23,8 @@ to the application. See the sample format below.
 * **802.11n:** legacy training and HT-SIG. HT payload decoding is not implemented.
 * **802.11ax:** HE SU HE-SIG-A, including stream count and modulation parameters.
   HE payload decoding is not implemented in the shared C library.
-* **Bluetooth LE:** LE1M and LE2M packets. LE Coded support currently stops at
-  preamble detection.
+* **Bluetooth LE:** LE 1M, LE 2M and LE Coded (S=2 and S=8). On a sensor,
+  admission can stop at a coded preamble. The host decoder recovers the PDU.
 
 Short captures are useful too: the decoder can recover training or a header
 without having the whole packet. Results distinguish a decoded address from a
@@ -66,6 +66,10 @@ packet = wifi(iq_words)
 advertisement = ble(ble_iq_words, sample_rate=4_000_000, channel=37)
 ```
 
+For BLE, `phy=0` searches for LE 1M and LE Coded packets. Use `phy=1` for
+LE 2M or `phy=2` for LE Coded alone. The returned `coding` is 2 or 8 for
+coded packets and zero for uncoded packets.
+
 Both functions return a dictionary, or `None` if decoding fails.
 `crc_checked` tells you whether enough data was available to check the CRC.
 `crc_valid` gives the result. `dsss_symbols()` returns soft DSSS symbols or
@@ -104,7 +108,7 @@ Each raw sample is a packed 32-bit word: signed 10-bit I in bits 0–9 and signe
 tap's convention, with the opposite sign to conventional complex baseband.
 
 WiFi samples must be at 20 MSa/s. BLE expects an IF of +2 MHz and a sample rate
-of 4, 8 or 16 MSa/s. LE2M needs at least 8 MSa/s. The C API also accepts circular
+of 4, 8, 16 or 32 MSa/s. LE2M needs at least 8 MSa/s. The C API also accepts circular
 buffers. If your radio already supplies packet metadata, the training-only
 functions can check the captured training without decoding the header again.
 

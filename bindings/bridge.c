@@ -47,8 +47,9 @@ int epd_decode_ble(const uint32_t *iq, unsigned words, unsigned rate, unsigned p
     memset(r, 0, EPD_RESULT_WORDS * sizeof(*r));
     if (!iq || !work || !words || words > 16384) return 0;
     epd_ble_packet_t p = {0};
-    if (!epd_ble_qualify(iq, words, 0, words, rate, phy, channel, work, 16384, &p)) return 0;
-    r[0] = 1; r[1] = 100 + phy; r[12] = p.identity_valid | ((p.access_address == 0x8e89bed6u) << 1) | (p.crc_valid << 2);
+    unsigned coding;
+    if (!epd_ble_decode(iq, words, rate, phy, channel, work, 16384, &p, &coding)) return 0;
+    r[0] = 1; r[1] = 100 + (coding ? 2 : phy); r[2] = coding; r[12] = p.identity_valid | ((p.access_address == 0x8e89bed6u) << 1) | (p.crc_valid << 2);
     r[13] = p.prefix_length; r[14] = p.access_address; r[15] = p.packet_crc;
     memcpy(r + 16, p.prefix, p.prefix_length);
     return 1;

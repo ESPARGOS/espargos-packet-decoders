@@ -11,7 +11,7 @@ extern "C" {
 /* Input/work/output must not overlap; no pointers are retained. offset is less
  * than capacity; words is at most capacity. Lengths are sample words, not bytes.
  * phy=0 is LE1M, phy=1 is LE2M; channel is the logical BLE channel, 0..39.
- * sample_rate is 4000000, 8000000 or 16000000 (LE2M requires at least 8000000).
+ * sample_rate is 4, 8, 16 or 32 MHz (LE2M requires at least 8000000).
  * An int16_t scratch buffer of words elements is sufficient for either PHY.
  * Separate scratch buffers allow concurrent calls. False means no result;
  * ignore packet contents on failure. Success may describe only a preamble,
@@ -28,6 +28,11 @@ typedef struct {
 bool epd_ble_qualify(const uint32_t *iq, unsigned capacity, unsigned offset,
     unsigned words, unsigned sample_rate, unsigned phy, unsigned channel,
     int16_t *scratch, size_t scratch_words, epd_ble_packet_t *packet);
+
+/* Full host decode, including FEC. phy=0 searches 1M and Coded, 1 selects
+ * 2M, 2 selects Coded alone. On success coding is 0, 2 or 8. */
+bool epd_ble_decode(const uint32_t *iq, unsigned words, unsigned rate, unsigned phy, unsigned channel,
+    int16_t *work, size_t work_words, epd_ble_packet_t *out, unsigned *coding);
 
 #ifdef __cplusplus
 }

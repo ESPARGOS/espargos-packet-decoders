@@ -122,7 +122,7 @@ class PacketDecoders {
         const r = m.HEAPU32.subarray(this.result / 4, this.result / 4 + 26);
         if (r[0] !== 1) throw Error('Unsupported decoder ABI');
         const bytes = m.HEAPU8;
-        if (r[1] >= 100) return {protocol:'ble', phy:r[1]-100, identity_valid:!!(r[12]&1),
+        if (r[1] >= 100) return {protocol:'ble', phy:r[1]-100, coding:r[2], identity_valid:!!(r[12]&1),
             crc_checked:!!(r[12]&2), crc_valid:!!(r[12]&4),
             prefix:bytes.slice(this.result+64,this.result+64+r[13]),
             access_address:r[14], packet_crc:r[15]};
@@ -170,10 +170,10 @@ class PacketDecoders {
         return this.readResult(m._epd_decode_wifi_ofdm(this.ofdm,symbols.length/192,this.work,this.result));
     }
     ble(iq, {sample_rate = 4000000, phy = 0, channel = 37} = {}) {
-        PacketDecoders.integer(sample_rate, 'sample_rate', 4000000, 16000000);
-        PacketDecoders.integer(phy, 'phy', 0, 1);
+        PacketDecoders.integer(sample_rate, 'sample_rate', 4000000, 32000000);
+        PacketDecoders.integer(phy, 'phy', 0, 2);
         PacketDecoders.integer(channel, 'channel', 0, 39);
-        if (![4000000, 8000000, 16000000].includes(sample_rate) || (phy === 1 && sample_rate < 8000000))
+        if (![4000000, 8000000, 16000000, 32000000].includes(sample_rate) || (phy === 1 && sample_rate < 8000000))
             throw RangeError('Unsupported BLE sample rate for this PHY');
         return this.decode(iq, 1, sample_rate, phy, channel);
     }

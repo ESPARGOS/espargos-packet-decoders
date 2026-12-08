@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Portable WiFi/BLE decoding of ESPARGOS packed signed 10-bit IQ samples.
 
-WiFi: 20 MS/s, raw tap Q polarity. BLE: IF +2 MHz, 4/8/16 MS/s.
+WiFi: 20 MS/s, raw tap Q polarity. BLE: IF +2 MHz, 4/8/16/32 MS/s.
 Native modem metadata should be used directly when available; select a training
 stage to validate IQ without decoding headers or FCS again.
 """
@@ -48,7 +48,7 @@ def _result(raw):
     if v[0] != 1:
         raise RuntimeError('Unsupported decoder ABI')
     if v[1] >= 100:
-        return dict(protocol='ble', phy=v[1]-100, identity_valid=bool(v[12]&1),
+        return dict(protocol='ble', phy=v[1]-100, coding=v[2], identity_valid=bool(v[12]&1),
                     crc_checked=bool(v[12]&2), crc_valid=bool(v[12]&4),
                     prefix=raw[64:64+v[13]], access_address=v[14], packet_crc=v[15])
     packet = dict(protocol='wifi', phy=v[1], rate_half_mbps=v[2], mcs=v[3], stbc=v[4],
@@ -83,11 +83,11 @@ def wifi(iq, *, stage='full', training_hint=0):
     return _result(_native.decode(_samples(iq), 0, STAGES[stage], hint, 0))
 
 def ble(iq, *, sample_rate=4_000_000, phy=0, channel=37):
-    """Qualify BLE 1M/2M; unknown connection CRC seeds remain unverified."""
-    sample_rate = _integer(sample_rate, 'sample_rate', 4000000, 16000000)
-    phy = _integer(phy, 'phy', 0, 1)
+    """Decode LE 1M, 2M or Coded. Unknown connection CRC seeds remain unverified."""
+    sample_rate = _integer(sample_rate, 'sample_rate', 4000000, 32000000)
+    phy = _integer(phy, 'phy', 0, 2)
     channel = _integer(channel, 'channel', 0, 39)
-    if sample_rate not in (4000000, 8000000, 16000000) or (phy == 1 and sample_rate < 8000000):
+    if sample_rate not in (4000000, 8000000, 16000000, 32000000) or (phy == 1 and sample_rate < 8000000):
         raise ValueError('Unsupported BLE sample rate for this PHY')
     return _result(_native.decode(_samples(iq), 1, sample_rate, phy, channel))
 
