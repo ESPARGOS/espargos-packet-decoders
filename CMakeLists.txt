@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 if(COMMAND idf_component_register)
     idf_component_register(SRCS "src/wifi.c" "src/ble.c" INCLUDE_DIRS "include")
+    # A sensor demodulates every candidate while its receiver keeps sampling.
+    set_source_files_properties(src/ble.c PROPERTIES COMPILE_OPTIONS "-O2")
     return()
 endif()
 project(espargos_packet_decoders VERSION 0.1.0 LANGUAGES C)

@@ -151,6 +151,50 @@ static bool decode_coded(const int16_t *samples, unsigned symbols, int center,
 
 typedef bool (*coded_decoder)(const int16_t *, unsigned, int, unsigned, epd_ble_packet_t *, unsigned *);
 
+/* Frequency discriminator with its filter state. A candidate is demodulated
+ * only as far as the search reads: a burst without a preamble is rejected
+ * after its first few hundred samples instead of after all of them, and a
+ * packet costs its own length, not that of the capture around it. */
+typedef struct {
+    const uint32_t *iq;
+    int16_t *work;
+    unsigned capacity, at, step, target, taps, done, count;
+    int hi[4], hq[4], previous[4];
+    int si, sq, pi, pq, sum;
+} demodulator_t;
+
+static void demodulate_to(demodulator_t *d, unsigned end)
+{
+    if (end > d->count) end = d->count;
+    unsigned at = d->at;
+    int si = d->si, sq = d->sq, pi = d->pi, pq = d->pq, sum = d->sum;
+    for (unsigned n = d->done; n < end; n++) {
+        uint32_t sample = d->iq[at];
+        at += d->step;
+        if (at >= d->capacity) at -= d->capacity;
+        int i = (int)((sample & 1023) ^ 512) - 512;
+        int q = (int)(((sample >> 10) & 1023) ^ 512) - 512;
+        if (d->target == 4) { if (n & 1) { i = -i; q = -q; } }
+        else {
+            int a = i;
+            switch (n & 3) {
+            case 1: i = q; q = -a; break;
+            case 2: i = -i; q = -q; break;
+            case 3: i = -q; q = a; break;
+            }
+        }
+        unsigned slot = n & (d->taps - 1);
+        si += i - d->hi[slot]; sq += q - d->hq[slot]; d->hi[slot] = i; d->hq[slot] = q;
+        int power = (si * si + sq * sq + pi * pi + pq * pq) / 2;
+        int value = power ? ((pq * si - pi * sq) * 128 / power) * 8 : 0;
+        pi = si; pq = sq;
+        sum += value - d->previous[n & 3]; d->previous[n & 3] = value;
+        d->work[n] = sum / 4;
+    }
+    d->at = at; d->si = si; d->sq = sq; d->pi = pi; d->pq = pq; d->sum = sum;
+    if (end > d->done) d->done = end;
+}
+
 static bool demodulate(const uint32_t *iq, unsigned capacity, unsigned offset,
     unsigned words, unsigned rate, unsigned phy, unsigned channel,
     int16_t *work, size_t work_words, epd_ble_packet_t *out, coded_decoder decode, unsigned *coding)
@@ -163,34 +207,15 @@ static bool demodulate(const uint32_t *iq, unsigned capacity, unsigned offset,
     if (!step) return false;
     unsigned count = words / step;
     if (count > work_words || count < (preamble + 72) * 4) return false;
-    int hi[4] = {0}, hq[4] = {0}, previous[4] = {0};
-    int si = 0, sq = 0, pi = 0, pq = 0, sum = 0;
-    unsigned taps = target / 2;
-    for (unsigned n = 0; n < count; n++) {
-        uint32_t sample = iq[(offset + n * step) % capacity];
-        int i = (int)((sample & 1023) ^ 512) - 512;
-        int q = (int)(((sample >> 10) & 1023) ^ 512) - 512;
-        if (target == 4) { if (n & 1) { i = -i; q = -q; } }
-        else {
-            int a = i;
-            switch (n & 3) {
-            case 1: i = q; q = -a; break;
-            case 2: i = -i; q = -q; break;
-            case 3: i = -q; q = a; break;
-            }
-        }
-        unsigned slot = n & (taps - 1);
-        si += i - hi[slot]; sq += q - hq[slot]; hi[slot] = i; hq[slot] = q;
-        int power = (si * si + sq * sq + pi * pi + pq * pq) / 2;
-        int value = power ? ((pq * si - pi * sq) * 128 / power) * 8 : 0;
-        pi = si; pq = sq;
-        sum += value - previous[n & 3]; previous[n & 3] = value;
-        work[n] = sum / 4;
-    }
+    demodulator_t d = {.iq = iq, .work = work, .capacity = capacity, .at = offset, .step = step,
+                       .target = target, .taps = target / 2, .count = count};
+    /* The host decodes coded packets from the whole capture. */
+    if (decode) demodulate_to(&d, count);
     if (phy != 1) {
         static const int pattern[8] = {-1,-1,1,1,1,1,-1,-1};
         for (unsigned start = 8; start < 256 && start + (376 + 43 * 2) * 4 < count; start++) {
             int sx = 0, xy = 0, xx = 0;
+            demodulate_to(&d, start + 80 * 4);
             for (unsigned k = 0; k < 80; k++) {
                 int x = work[start + k * 4];
                 sx += x; xy += x * pattern[k & 7]; xx += x * x;
@@ -214,6 +239,7 @@ static bool demodulate(const uint32_t *iq, unsigned capacity, unsigned offset,
     bool found = false;
     for (unsigned start = 8; start < 64 * target && start + (preamble + 72) * 4 < count; start++) {
         int sx = 0, xy = 0, xx = 0;
+        demodulate_to(&d, start + (preamble + 32) * 4);
         for (unsigned k = 0; k < preamble; k++) {
             int x = work[start + k * 4];
             sx += x; xx += x * x; xy += k & 1 ? x : -x;
@@ -238,6 +264,7 @@ static bool demodulate(const uint32_t *iq, unsigned capacity, unsigned offset,
         bool advertising = aa == ADVERTISING_ACCESS_ADDRESS;
         while (bytes < size + 3) {
             if (begin + (32 + (bytes + 1) * 8) * 4 >= count) break;
+            demodulate_to(&d, begin + (32 + (bytes + 1) * 8) * 4);
             unsigned value = 0;
             for (unsigned bit = 0; bit < 8; bit++) {
                 value |= ((work[begin + (32 + bytes * 8 + bit) * 4] > center) ^ (whitening & 1)) << bit;
