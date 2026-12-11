@@ -45,6 +45,14 @@ class SymbolsTests(unittest.TestCase):
                 self.assertLess(evm, .22)
                 self.assertGreater(evm, .001)
                 cases.append(dict(iq=iq.tolist(), options=options))
+                # At 40 MSa/s the entire capture spans only 102.4 us.
+                # It can start in SYNC and still contain a valid PLCP and data.
+                offset = 83 + ((56 if short else 128) - 30) * 20
+                crop = iq[offset:offset+2048]
+                decoded = dsss_symbols(crop)
+                self.assertEqual(decoded['rate'], rate)
+                self.assertTrue(decoded['points'])
+                cases.append(dict(iq=crop.tolist(), options=options))
                 start = packet['training_start']; count = packet['training_words']
                 training = iq[start-20:start+count+20]
                 options = dict(field='barker', training=20, trainingWords=count, cfo=packet['cfo_hz'])

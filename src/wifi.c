@@ -1015,8 +1015,8 @@ static void cck_prefix(workspace_t *w, unsigned count, unsigned first, unsigned 
     prefix(packet, payload, bytes, bytes == packet->length_bytes);
 }
 
-static bool dsss(workspace_t *w, unsigned count, epd_wifi_packet_t *packet) {
-    if (count < 1920)
+static bool dsss(workspace_t *w, unsigned count, epd_wifi_packet_t *packet, unsigned min_sync) {
+    if (count < (min_sync + 8 + 42) * 20)
         return false;
     bool valid = false;
     float best = 0;
@@ -1045,21 +1045,25 @@ static bool dsss(workspace_t *w, unsigned count, epd_wifi_packet_t *packet) {
         memset(w->decoded, 0, 7);
         for (unsigned n = 7; n < bits; n++)
             w->decoded[n] = w->serial[n] ^ w->serial[n - 4] ^ w->serial[n - 7];
-        uint16_t sfd = bit_value(w->decoded + 47, 16);
-        for (unsigned n = 48; n + 40 < bits; n++) {
+        uint16_t sfd = bit_value(w->decoded + min_sync + 7, 16);
+        for (unsigned n = min_sync + 8; n + 40 < bits; n++) {
             sfd = (sfd >> 1) | ((uint16_t)w->decoded[n + 15] << 15);
             const bool short_header = sfd == 0x05cf;
             if (sfd != 0xf3a0 && !short_header)
                 continue;
             if (!short_header && n + 64 >= bits)
                 continue;
+            /* The first eight symbols initialize differential detection
+             * and the descrambler when the capture starts inside SYNC. */
+            unsigned sync = n < 48 ? n - 8 : 40;
             unsigned ones = 0;
-            for (unsigned k = n - 40; k < n; k++)
+            for (unsigned k = n - sync; k < n; k++)
                 ones += w->decoded[k];
-            if (short_header ? ones > 4 : ones < 36)
+            if ((short_header ? ones : sync - ones) * 10 > sync)
                 continue;
             cf sum = {0, 0};
-            for (unsigned k = n - 40; k < n; k++) {
+            /* The SFD also uses DBPSK, including with a short preamble. */
+            for (unsigned k = n - sync; k < n + 16; k++) {
                 float a = w->symbols_i[k], b = w->symbols_q[k], c = w->symbols_i[k + 1],
                       d = w->symbols_q[k + 1];
                 cf delta = {a * c + b * d, a * d - b * c};
@@ -1069,7 +1073,7 @@ static bool dsss(workspace_t *w, unsigned count, epd_wifi_packet_t *packet) {
                     sum.i += 2 * delta.r * delta.i / e;
                 }
             }
-            float quality = sqrtf(power(sum)) / 40;
+            float quality = sqrtf(power(sum)) / (sync + 16);
             if (quality < .75f || (valid && quality <= best))
                 continue;
             float rotation = atan2f(sum.i, sum.r) / 2;
@@ -1106,8 +1110,8 @@ static bool dsss(workspace_t *w, unsigned count, epd_wifi_packet_t *packet) {
                 p.length_bytes--;
             int start = (int)phase + 20 * ((int)n + 1 - (short_header ? 56 : 128));
             p.frame_start = start >= 0 ? start : UINT16_MAX;
-            p.training_start = phase + 20 * (n - 40);
-            p.training_words = 800;
+            p.training_start = phase + 20 * (n - sync);
+            p.training_words = 20 * sync;
             if (rate == 2) {
                 unsigned available = (bits - n - 64) / 8,
                          bytes = available < p.length_bytes ? available : p.length_bytes;
@@ -1176,7 +1180,7 @@ static bool qualify(const uint32_t *ring, uint32_t capacity, uint32_t offset, ui
         w->i[n] = i;
         w->q[n] = -q;
     }
-    return ofdm(w, words, packet) || (!ofdm_only && dsss(w, words, packet));
+    return ofdm(w, words, packet) || (!ofdm_only && dsss(w, words, packet, 40));
 }
 
 bool epd_wifi_qualify(const uint32_t *ring, uint32_t capacity, uint32_t offset, uint32_t words,
@@ -1307,20 +1311,14 @@ unsigned epd_wifi_dsss_symbols(const uint32_t *samples, unsigned words, unsigned
     if (!samples || !scratch || !out || !rate || !capacity || words > MAX_WORDS ||
         kind > 1 || words < 200) return 0;
     workspace_t *w = scratch;
-    // Crops can start inside SYNC. Leave search/descrambler history before
-    // the real samples; no returned point is taken from this idle padding.
-    unsigned pad = kind == 0 && words <= MAX_WORDS - 400 ? 400 : 0;
-    memset(w->i, 0, pad * sizeof(w->i[0]));
-    memset(w->q, 0, pad * sizeof(w->q[0]));
     for (unsigned n = 0; n < words; n++) {
-        w->i[n + pad] = ((samples[n] & 1023) ^ 512) - 512;
-        w->q[n + pad] = -((int)(((samples[n] >> 10) & 1023) ^ 512) - 512);
+        w->i[n] = ((samples[n] & 1023) ^ 512) - 512;
+        w->q[n] = -((int)(((samples[n] >> 10) & 1023) ^ 512) - 512);
     }
-    words += pad;
     unsigned start, end;
     if (kind == 0) {
         epd_wifi_packet_t p;
-        if (!dsss(w, words, &p) || w->dsss_pbcc) return 0;
+        if (!dsss(w, words, &p, 16) || w->dsss_pbcc) return 0;
         start = w->dsss_payload_start;
         cfo_hz = p.cfo_hz;
         *rate = p.rate_half_mbps;
