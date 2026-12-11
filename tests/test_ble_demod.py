@@ -43,6 +43,18 @@ class DemodulationTest(unittest.TestCase):
                 self.assertEqual(packet["prefix"], pdu[:32])
                 self.assertFalse(packet["crc_valid"])
 
+    def test_interferer_at_decimation_alias(self):
+        # A stronger tone one output sample rate away would alias to DC
+        # if the receiver simply discarded the intervening samples.
+        for phy in (0, 1):
+            signal, pdu = waveform(0x8E89BED6, phy=phy, divider=1)
+            offset = 2_000_000 - (4_000_000 if phy == 0 else 8_000_000)
+            tone = 200 * np.exp(2j * np.pi * offset / 32_000_000 * np.arange(signal.size))
+            packet = self.decode(signal + tone, 1, phy)
+            self.assertIsNotNone(packet)
+            self.assertTrue(packet["crc_valid"])
+            self.assertEqual(packet["prefix"], pdu)
+
     def test_carrier_offset_and_noise(self):
         for phy, divider in ((0, 8), (1, 4)):
             for cfo in (-100_000, 0, 100_000):

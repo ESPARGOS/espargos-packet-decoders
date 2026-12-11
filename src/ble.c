@@ -158,22 +158,43 @@ typedef bool (*coded_decoder)(const int16_t *, unsigned, int, unsigned, epd_ble_
 typedef struct {
     const uint32_t *iq;
     int16_t *work;
-    unsigned capacity, at, step, target, taps, done, count;
+    unsigned capacity, at, step, target, taps, done, count, phase_step, shift;
     int hi[4], hq[4], previous[4];
     int si, sq, pi, pq, sum;
 } demodulator_t;
 
 static void demodulate_to(demodulator_t *d, unsigned end)
 {
+    if (end <= d->done) return;
     if (end > d->count) end = d->count;
     unsigned at = d->at;
     int si = d->si, sq = d->sq, pi = d->pi, pq = d->pq, sum = d->sum;
     for (unsigned n = d->done; n < end; n++) {
         uint32_t sample = d->iq[at];
-        at += d->step;
-        if (at >= d->capacity) at -= d->capacity;
+        if (++at == d->capacity) at = 0;
         int i = (int)((sample & 1023) ^ 512) - 512;
         int q = (int)(((sample >> 10) & 1023) ^ 512) - 512;
+        if (d->step > 1) {
+            /* Mix the +2 MHz IF to baseband before averaging each decimation
+             * interval. Output phases are multiples of a quarter turn, so
+             * only the relative phases inside the interval need multiplies.
+             * Q7 coefficients, indexed in sixteenths of a turn. */
+            static const int16_t cos16[] = {128, 118, 91, 49, 0, -49, -91, -118};
+            static const int16_t sin16[] = {0, 49, 91, 118, 128, 118, 91, 49};
+            i *= 128;
+            q *= 128;
+            for (unsigned j = 1; j < d->step; ++j) {
+                unsigned phase = j * d->phase_step;
+                sample = d->iq[at];
+                if (++at == d->capacity) at = 0;
+                int x = (int)((sample & 1023) ^ 512) - 512;
+                int y = (int)(((sample >> 10) & 1023) ^ 512) - 512;
+                i += x * cos16[phase] + y * sin16[phase];
+                q += y * cos16[phase] - x * sin16[phase];
+            }
+            i = (i + (int)d->step * 64) >> d->shift;
+            q = (q + (int)d->step * 64) >> d->shift;
+        }
         if (d->target == 4) { if (n & 1) { i = -i; q = -q; } }
         else {
             int a = i;
@@ -209,8 +230,8 @@ static bool demodulate(const uint32_t *iq, unsigned capacity, unsigned offset,
     if (count > work_words || count < (preamble + 72) * 4) return false;
     demodulator_t d = {.iq = iq, .work = work, .capacity = capacity, .at = offset, .step = step,
                        .target = target, .taps = target / 2, .count = count};
-    /* The host decodes coded packets from the whole capture. */
-    if (decode) demodulate_to(&d, count);
+    d.phase_step = 32000000u / rate;
+    d.shift = step == 8 ? 10 : step == 4 ? 9 : 8;
     if (phy != 1) {
         static const int pattern[8] = {-1,-1,1,1,1,1,-1,-1};
         for (unsigned start = 8; start < 256 && start + (376 + 43 * 2) * 4 < count; start++) {
@@ -225,6 +246,7 @@ static bool demodulate(const uint32_t *iq, unsigned capacity, unsigned offset,
             if (abs(center) <= 400 && amplitude >= 80 && amplitude <= 600 && variance > 0 &&
                 (int64_t)amplitude * amplitude * 100 >= (int64_t)variance * 85) {
                 if (decode) {
+                    demodulate_to(&d, count);
                     unsigned begin = start + 80 * 4;
                     if (decode(work + begin, (count - begin + 3) / 4, center, channel, out, coding)) return true;
                     continue;
