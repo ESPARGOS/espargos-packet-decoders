@@ -395,23 +395,71 @@ static void legacy_prefix(workspace_t *w, unsigned count, unsigned t, float omeg
     prefix(packet, payload, bytes, complete && bytes == packet->length_bytes);
 }
 
-/* A complete failed payload may be dominated by colored interference.
- * Estimate each tone's noise from the difference of the two repeated L-LTFs.
- * One difference is a noisy estimate: retain the band-average floor instead
- * of promoting tones whose difference happened to be small. Successful and
- * truncated decodes keep the original fast path and evidence unchanged. */
-static void legacy_noise_retry(workspace_t *w, unsigned count, unsigned t, float omega,
-                               channel_t *channel, epd_wifi_packet_t *packet) {
+static void estimate_channel(workspace_t *w, unsigned t, float omega, channel_t *channel,
+                             cf *second, float *noise) {
+    symbol(w, t, t, omega, channel->inverse);
+    symbol(w, t + 64, t, omega, second);
+    float maximum = 1;
+    for (unsigned k = 0; k < 64; k++) {
+        float sign = wifi_ltf_sign[(k + 32) % 64];
+        if (noise)
+            noise[k] = .5f * power((cf){channel->inverse[k].r - second[k].r,
+                                         channel->inverse[k].i - second[k].i});
+        cf h = {(channel->inverse[k].r + second[k].r) * .5f * sign,
+                (channel->inverse[k].i + second[k].i) * .5f * sign};
+        if (noise) second[k] = conjugate(h);
+        channel->weights[k] = power(h);
+        if (channel->weights[k] > maximum)
+            maximum = channel->weights[k];
+        float denominator = channel->weights[k] > 1 ? channel->weights[k] : 1;
+        channel->inverse[k] = (cf){h.r / denominator, -h.i / denominator};
+    }
+    /* Channel inversion is shared by every symbol of this packet. Software
+     * float division is expensive on C61; do it once per subcarrier. */
+    for (unsigned k = 0; k < 64; k++)
+        channel->weights[k] /= maximum;
+}
+
+/* A late dominant path can put the end of the FFT in the next symbol.
+ * Recover the delay profile from the conjugate L-LTF channel and maximize
+ * the energy inside the 16-sample cyclic prefix. The reported packet time
+ * remains tied to the same correlation peak. */
+static unsigned guard_advance(cf *bins, unsigned t, const float *noise) {
+    /* For the average of two L-LTFs the noise variance halves.
+     * Parseval scales energy by 64 for our unnormalized FFT. */
+    float uncertainty = 0;
+    for (unsigned k = 0; k < 64; k++)
+        if (wifi_ltf_sign[(k + 32) % 64]) uncertainty += 32 * noise[k];
+    fft(bins);
+    float gain = 0, best = uncertainty;
+    unsigned advance = 0;
+    for (unsigned n = 1; n <= 16 && n <= t; n++) {
+        gain += power(bins[64 - n]) - power(bins[17 - n]);
+        if (gain > best) {
+            best = gain;
+            advance = n;
+        }
+    }
+    return advance;
+}
+
+static void legacy_retry(workspace_t *w, unsigned count, unsigned t, float omega,
+                         channel_t *channel, epd_wifi_packet_t *packet) {
     if (w->ofdm_soft || !packet->crc_checked || packet->crc_valid) return;
-    cf first[64], second[64];
+    cf bins[64];
+    /* Estimate colored interference from the difference of the repeated
+     * symbols. Retain the band-average noise floor for a single observation. */
     float noise[64], mean = 0;
     unsigned active = 0;
-    symbol(w, t, t, omega, first);
-    symbol(w, t + 64, t, omega, second);
-    for (unsigned k = 0; k < 64; k++) {
-        noise[k] = .5f * power((cf){first[k].r-second[k].r, first[k].i-second[k].i});
-        if (wifi_ltf_sign[(k+32)%64]) { mean += noise[k]; active++; }
+    estimate_channel(w, t, omega, channel, bins, noise);
+    unsigned advance = guard_advance(bins, t, noise);
+    if (advance) {
+        t -= advance;
+        count -= advance;
+        estimate_channel(w, t, omega, channel, bins, noise);
     }
+    for (unsigned k = 0; k < 64; k++)
+        if (wifi_ltf_sign[(k + 32) % 64]) { mean += noise[k]; active++; }
     mean = fmaxf(64.0f / 6, mean / active);
     float maximum = 1e-20f;
     for (unsigned k = 0; k < 64; k++) {
@@ -509,23 +557,7 @@ static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
     float weights[64];
     int16_t soft[48];
     if (!w->ofdm_soft) {
-        symbol(w, t, t, omega, channel.inverse);
-        symbol(w, t + 64, t, omega, second);
-        float maximum = 1;
-        for (unsigned k = 0; k < 64; k++) {
-            float sign = wifi_ltf_sign[(k + 32) % 64];
-            cf h = {(channel.inverse[k].r + second[k].r) * .5f * sign,
-                    (channel.inverse[k].i + second[k].i) * .5f * sign};
-            channel.weights[k] = power(h);
-            if (channel.weights[k] > maximum)
-                maximum = channel.weights[k];
-            float denominator = channel.weights[k] > 1 ? channel.weights[k] : 1;
-            channel.inverse[k] = (cf){h.r / denominator, -h.i / denominator};
-        }
-        /* Channel inversion is shared by every symbol of this packet. Software
-         * float division is expensive on C61; do it once per subcarrier. */
-        for (unsigned k = 0; k < 64; k++)
-            channel.weights[k] /= maximum;
+        estimate_channel(w, t, omega, &channel, second, NULL);
     }
     equalized(w, t + 144, t, omega, &channel, 0, bins, weights);
     bpsk_soft(bins, weights, false, soft);
@@ -612,7 +644,7 @@ static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
     }
     if (w->extended_only) return false;
     legacy_prefix(w, count, t, omega, &channel, p);
-    legacy_noise_retry(w, count, t, omega, &channel, p);
+    legacy_retry(w, count, t, omega, &channel, p);
     return true;
 }
 

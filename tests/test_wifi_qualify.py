@@ -81,6 +81,18 @@ class WiFiQualificationTests(unittest.TestCase):
                         len(samples), self.scratch, C.byref(packet))
         return valid, packet
 
+    def test_delayed_dominant_path(self):
+        # Both paths fit the prefix, but an FFT at the peak alone includes
+        # samples from the next symbol on the earlier path.
+        for rate, delay in ((24, 12), (36, 6), (54, 3)):
+            wave = phy.synthesize_nonht(phy.make_probe_request(), rate)
+            channel = np.zeros(delay + 1, complex)
+            channel[0], channel[-1] = 0.7j, 1
+            iq = packed(np.convolve(wave, channel), cfo=25000, noise=0.5)
+            ok, packet = self.admit(iq, 15999)
+            self.assertTrue(ok and packet.crc_valid, (rate, delay))
+            self.assertEqual(packet.training_start, 192 + delay)
+
     def test_noise_weighted_payload_retry(self):
         # These complete packets failed CRC with channel-power-only metrics.
         # Their L-SIG stays fixed; only the payload reliability is retried.
