@@ -107,7 +107,12 @@ Each raw sample is a packed 32-bit word: signed 10-bit I in bits 0–9 and signe
 10-bit Q in bits 10–19. The upper bits are ignored. Q follows the ESPARGOS ADC
 tap's convention, with the opposite sign to conventional complex baseband.
 
-WiFi samples must be at 20 MSa/s. BLE expects an IF of +2 MHz and a sample rate
+WiFi header decoding uses 20 MSa/s. For a 40 MSa/s capture, extract the
+primary channel with `epd_wifi_primary20` (secondary above = 1, below = 2).
+Keep the original samples for HT40 spatial training and data. A 20 MHz
+packet on the primary uses the filtered samples throughout.
+
+BLE expects an IF of +2 MHz and a sample rate
 of 4, 8, 16 or 32 MSa/s. LE2M needs at least 8 MSa/s. The C API also accepts circular
 buffers. If your radio already supplies packet metadata, the training-only
 functions can check the captured training without decoding the header again.
@@ -178,8 +183,8 @@ protection duration. Header CRC validation does not assert payload FCS validity.
 
 HE payload FEC/MAC decoding is not implemented here. MU, TB and ER SU formats,
 and incomplete or invalid HE-SIG-A, retain the generic extended-OFDM result.
-The browser and Python SDK use the same host-side spatial decoder for HT20
-and HE SU20. Call `epd_spatial_layout` for the training and payload FFT
+The browser and Python SDK use the same host-side spatial decoder for HT20,
+HT40 and HE SU20. Call `epd_spatial_layout` for the training and payload FFT
 windows relative to the first legacy LTF. Pass the aligned receiver spectra
 to `epd_spatial_decode` to recover measured per-path CSI and up to eight
 payload symbols. CSI remains available with a single receive antenna.
