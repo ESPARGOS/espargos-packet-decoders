@@ -73,8 +73,8 @@ class PacketDecoders {
             throw Error('Spatial decoder failed');
         memory = new Float64Array(m.HEAPU8.buffer);
         const read = i => ({re: memory[i], im: memory[i+1]});
-        const edge = phy === 4 ? 122 : 28, spacing = 20e6/fft;
-        const pilots = phy === 4 ? [-116,-90,-48,-22,22,48,90,116] : [-21,-7,7,21];
+        const edge = phy === 4 ? 122 : fft === 128 ? 58 : 28, spacing = phy === 4 ? 78125 : 312500;
+        const pilots = phy === 4 ? [-116,-90,-48,-22,22,48,90,116] : fft === 128 ? [-53,-25,-11,11,25,53] : [-21,-7,7,21];
         for (const [r,row] of rows.entries()) {
             const tones = [];
             for (let k = -edge; k <= edge; k++) {
@@ -147,6 +147,17 @@ class PacketDecoders {
             throw RangeError(`${name} must be an integer in ${low}..${high}`);
         return value;
     }
+    primary20(iq, secondary) {
+        if (!this.work) throw Error('Decoder has been destroyed');
+        const m = this.module;
+        if (!(iq instanceof Uint32Array) || !iq.length || iq.length > 16384 || iq.length % 2 ||
+                (secondary !== 1 && secondary !== 2))
+            throw new RangeError('Expected even IQ length and secondary 1 or 2');
+        m.HEAPU32.set(iq, this.iq / 4);
+        m._epd_wifi_primary20(this.iq, iq.length, secondary, this.work);
+        return m.HEAPU32.slice(this.work / 4, this.work / 4 + iq.length / 2);
+    }
+
     wifi(iq, {stage = 'full', training_hint = 0} = {}) {
         const stages = {full:0, training:1, extended_header:2, native_ofdm:3, native_dsss:4};
         if (typeof stage !== 'string') throw TypeError('stage must be a string');

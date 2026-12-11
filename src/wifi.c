@@ -31,6 +31,36 @@ typedef struct {
     uint8_t serial[MAX_WORDS / 10 + 16], decoded[MAX_WORDS / 10 + 16];
 } workspace_t;
 
+static unsigned pack_adc(int value) {
+    value = (value + 16384) >> 15;
+    return (unsigned)(value < -512 ? -512 : value > 511 ? 511 : value) & 1023;
+}
+
+bool epd_wifi_primary20(const uint32_t *iq, unsigned words, int secondary, uint32_t *out) {
+    if (!iq || !out || !words || words > MAX_WORDS || words % 2 || (secondary != 1 && secondary != 2))
+        return false;
+    /* 47-tap Kaiser (beta=5) half-band FIR in Q15. Mixing by Fs/4
+     * alternates the sign of successive odd taps. Their two symmetric
+     * inputs have opposite rotations, so each pair costs one real
+     * multiply per component. The tap stores conjugated IQ. */
+    static const int16_t taps[] = {10386, 3347, 1875, 1206, 813, 553, 371, 241, 149, 85, 43, 17};
+    int direction = secondary == 1 ? 1 : -1;
+    for (unsigned n = 0; n < words; n += 2) {
+        int i = 16384 * ((int)((iq[n] & 1023) ^ 512) - 512);
+        int q = 16384 * ((int)(((iq[n] >> 10) & 1023) ^ 512) - 512);
+        for (unsigned j = 0; j < sizeof(taps) / sizeof(*taps); j++) {
+            unsigned d = 2 * j + 1;
+            unsigned a = n >= d ? iq[n - d] : 0;
+            unsigned b = n + d < words ? iq[n + d] : 0;
+            i += taps[j] * ((int)(((b >> 10) & 1023) ^ 512) - (int)(((a >> 10) & 1023) ^ 512)) * direction;
+            q += taps[j] * ((int)((a & 1023) ^ 512) - (int)((b & 1023) ^ 512)) * direction;
+        }
+        int sign = n & 2 ? -1 : 1;
+        out[n / 2] = pack_adc(sign * i) | (pack_adc(sign * q) << 10);
+    }
+    return true;
+}
+
 size_t epd_wifi_qualify_workspace_size(void) { return sizeof(workspace_t); }
 static cf add(cf a, cf b) { return (cf){a.r + b.r, a.i + b.i}; }
 static cf mul(cf a, cf b) { return (cf){a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r}; }

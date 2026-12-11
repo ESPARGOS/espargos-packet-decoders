@@ -13,12 +13,26 @@ import unittest
 import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, os.environ.get('EPD_PYTHON_DIR', str(ROOT/'python')))
-from espargos_packet_decoders import wifi, ble, dsss_symbols
+from espargos_packet_decoders import wifi, ble, dsss_symbols, primary20
 from test_ble_qualify import waveform, packed
 from ble_waveforms import coded_waveform
 from test_wifi_qualify import colored_ofdm_iq
 
 class BindingTests(unittest.TestCase):
+    def test_primary_channel(self):
+        # A stronger signal in the opposite half must not alias into the passband.
+        n = np.arange(2048)
+        for secondary, sign in ((1, -1), (2, 1)):
+            for tone in (-26, 0, 26):
+                wanted = 100 * np.exp(2j*np.pi*tone*n/128)
+                x = wanted*np.exp(sign*.5j*np.pi*n) + 300*np.exp(-sign*.5j*np.pi*n)
+                pack = lambda y: np.rint(y).astype('i4') & 1023
+                raw = (pack(x.real) | (pack(-x.imag) << 10)).astype('u4')
+                out = np.frombuffer(primary20(raw, secondary), dtype='i4')
+                unpack = lambda a: ((a & 1023) ^ 512) - 512
+                z = unpack(out) - 1j*unpack(out >> 10)
+                np.testing.assert_allclose(z[12:-12], wanted[::2][12:-12], atol=1.5)
+
     def test_host_wasm_parity(self):
         wasm = Path(os.environ.get('EPD_WASM_DIR', ROOT/'dist'))
         self.assertTrue((wasm/'epd.wasm').exists(), 'Build WASM before cross-runtime tests')
@@ -45,6 +59,9 @@ class BindingTests(unittest.TestCase):
             z, _ = coded_waveform(coding=coding)
             for phy in (0, 2):
                 cases.append(dict(kind='ble', iq=packed(z).tolist(), options=dict(phy=phy), name=f'Coded S={coding} PHY {phy}'))
+        for secondary in (1, 2):
+            cases.append(dict(kind='primary20', iq=colored_ofdm_iq(6, 8, 1).tolist(),
+                              options=secondary, name='primary channel'))
         noise = np.random.default_rng(91).integers(0, 1<<20, 2048, dtype=np.uint32)
         for kind in ['wifi', 'ble']:
             cases.append(dict(kind=kind, iq=noise.tolist(), options={}, name=kind+' noise'))
@@ -52,6 +69,10 @@ class BindingTests(unittest.TestCase):
             source = Path(tmp)/'cases.json'; source.write_text(json.dumps(cases))
             results = json.loads(subprocess.check_output(['node', str(ROOT/'tests/wasm_decode.js'), str(wasm), str(source)]))
         for test, actual in zip(cases, results, strict=True):
+            if test['kind'] == 'primary20':
+                raw = np.asarray(test['iq'], dtype='=u4')
+                self.assertEqual(actual, np.frombuffer(primary20(raw, test['options']), dtype='=u4').tolist())
+                continue
             expected = (wifi if test['kind']=='wifi' else ble)(test['iq'], **test['options'])
             if expected:
                 for field in ['prefix', 'transmitter']:

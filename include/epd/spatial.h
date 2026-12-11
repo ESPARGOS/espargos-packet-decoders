@@ -2,7 +2,8 @@
 #ifndef EPD_SPATIAL_H
 #define EPD_SPATIAL_H
 
-/* HT20 (phy=2) and HE SU20 (phy=4). Offsets are relative to the first
+/* HT (phy=2, ltf=1 for 20 MHz or 2 for 40 MHz) and HE SU20 (phy=4,
+ * ltf=1/2/4). GI and offsets are in ADC samples relative to the first
  * legacy LTF FFT. All spectra use natural FFT bin order, without scaling. */
 typedef struct {
     int phy, paths, ltf_count, training_fft, training_offset, training_stride;

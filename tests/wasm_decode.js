@@ -10,6 +10,7 @@ const fs = require('fs'), path = require('path');
     const cases = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
     const results = cases.map(test => {
         const iq = Uint32Array.from(test.iq);
+        if (test.kind === 'primary20') return Array.from(decoder.primary20(iq, test.options));
         const r = decoder[test.kind](iq, test.options);
         if (r) for (const field of ['prefix', 'transmitter']) if (r[field]) r[field] = Array.from(r[field]);
         return r;

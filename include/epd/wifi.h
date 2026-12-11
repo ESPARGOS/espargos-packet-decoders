@@ -18,6 +18,11 @@
 extern "C" {
 #endif
 
+/* Filter a 40 MS/s capture to the primary 20 MHz channel. Secondary is
+ * 1 (above) or 2 (below). Output n is centered on input 2*n, with zero
+ * padding at both ends. Provide words/2 output words, separate from input. */
+bool epd_wifi_primary20(const uint32_t *iq, unsigned words, int secondary, uint32_t *out);
+
 enum {
     EPD_WIFI_PHY_OFDM = 0,
     EPD_WIFI_PHY_DSSS = 1,

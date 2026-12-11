@@ -17,7 +17,7 @@ subprocess.run(['emcc', '-O3', '-std=c99', '-I'+str(root/'include'),
     # The host fetches hashed assets and shares one binary across decoder workers.
     '-sINCOMING_MODULE_JS_API=["wasmBinary","locateFile","instantiateWasm","print","printErr","onAbort","onRuntimeInitialized","preRun","postRun"]',
     '-sEXPORTED_RUNTIME_METHODS=["HEAPU32","HEAPU8"]',
-    '-sEXPORTED_FUNCTIONS=["_malloc","_free","_epd_spatial_layout","_epd_spatial_decode","_epd_workspace_size","_epd_decode_wifi","_epd_decode_wifi_ofdm","_epd_decode_ble","_epd_wifi_dsss_symbols"]',
+    '-sEXPORTED_FUNCTIONS=["_malloc","_free","_epd_spatial_layout","_epd_spatial_decode","_epd_workspace_size","_epd_wifi_primary20","_epd_decode_wifi","_epd_decode_wifi_ofdm","_epd_decode_ble","_epd_wifi_dsss_symbols"]',
     '-o', str(out/'epd.js')], check=True)
 shutil.copyfile(root/'bindings/packet_decoders.js', out/'packet_decoders.js')
 

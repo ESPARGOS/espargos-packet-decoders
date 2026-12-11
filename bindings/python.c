@@ -5,6 +5,35 @@
 #include "bridge.h"
 #include "epd/wifi.h"
 #include "epd/spatial.h"
+static PyObject *primary20(PyObject *self, PyObject *args) {
+    (void)self;
+    Py_buffer input;
+    int secondary;
+    if (!PyArg_ParseTuple(args, "y*i", &input, &secondary)) return NULL;
+    if (!input.len || input.len > 16384 * 4 || input.len % 8 || (secondary != 1 && secondary != 2)) {
+        PyBuffer_Release(&input);
+        PyErr_SetString(PyExc_ValueError, "expected an even number of IQ samples and secondary 1 or 2");
+        return NULL;
+    }
+    PyObject *output = PyBytes_FromStringAndSize(NULL, input.len / 2);
+    if (output) {
+        uint32_t *aligned = input.buf;
+        if ((uintptr_t)input.buf % _Alignof(uint32_t)) {
+            aligned = PyMem_Malloc(input.len);
+            if (!aligned) {
+                Py_DECREF(output);
+                PyBuffer_Release(&input);
+                return PyErr_NoMemory();
+            }
+            memcpy(aligned, input.buf, input.len);
+        }
+        epd_wifi_primary20(aligned, input.len / 4, secondary, (uint32_t *)PyBytes_AS_STRING(output));
+        if (aligned != input.buf) PyMem_Free(aligned);
+    }
+    PyBuffer_Release(&input);
+    return output;
+}
+
 static PyObject *decode(PyObject *self, PyObject *args) {
     (void)self;
     Py_buffer input;
@@ -131,6 +160,7 @@ done:
   return result;
 }
 static PyMethodDef methods[] = {
+    {"primary20", primary20, METH_VARARGS, "Downconvert the primary 20 MHz channel to packed IQ bytes."},
     {"spatial_layout", spatial_layout, METH_VARARGS,
      "Training and payload FFT windows."},
     {"spatial_decode", spatial_decode, METH_VARARGS,

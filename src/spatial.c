@@ -50,8 +50,10 @@ int epd_spatial_layout(int phy, int paths, int ltf, int gi, epd_spatial_plan *p)
     if (!p || paths < 1 || paths > 8)
         return -1;
     int count = paths == 1 ? 1 : 2 * ((paths + 1) / 2);
-    if (phy == 2 && paths <= 4 && ltf == 1 && (gi == 8 || gi == 16)) {
-        *p = (epd_spatial_plan){phy, paths, count, 64, 464, 80, 64, 464 + 80 * count + gi - 16, 64 + gi};
+    if (phy == 2 && paths <= 4 && (ltf == 1 || ltf == 2) && (gi == 8 * ltf || gi == 16 * ltf)) {
+        int size = 64 * ltf;
+        *p = (epd_spatial_plan){phy, paths, count, size, 464 * ltf, 80 * ltf, size,
+                                (448 + 80 * count) * ltf + gi, size + gi};
     } else if (phy == 4 && (ltf == 1 || ltf == 2 || ltf == 4) && (gi == 16 || gi == 32 || gi == 64)) {
         int size = 64 * ltf;
         *p = (epd_spatial_plan){
@@ -61,18 +63,49 @@ int epd_spatial_layout(int phy, int paths, int ltf, int gi, epd_spatial_plan *p)
     return 0;
 }
 
-static const int ht_pilots[] = {-21, -7, 7, 21}, he_pilots[] = {-116, -90, -48, -22, 22, 48, 90, 116};
+static const int ht_pilots[] = {-21, -7, 7, 21};
+static const int ht40_pilots[] = {-53, -25, -11, 11, 25, 53};
+static const int he_pilots[] = {-116, -90, -48, -22, 22, 48, 90, 116};
+
+static int pilot_bins(int size, const int **bins) {
+    *bins = size == 256 ? he_pilots : size == 128 ? ht40_pilots : ht_pilots;
+    return size == 256 ? 8 : size == 128 ? 6 : 4;
+}
+
+/* IEEE 802.11-2012 Eq. (20-24). Each half repeats the 52 legacy
+ * tones with a filled DC bin and four more tones towards the center. */
+static int ht_training_sign(int k, int size) {
+    if (size == 128) {
+        static const int center[] = {-1, -1, -1, 1, 0, 0, 0, -1, 1, 1, -1};
+        if (abs(k) <= 5)
+            return center[k + 5];
+        k += k < 0 ? 32 : -32;
+        if (!k)
+            return 1;
+    }
+    return ht_sign[k + 28 - (k > 0)];
+}
+
 static const int pilot_patterns[4][4][4] = {
     {{1, 1, 1, -1}},
     {{1, 1, -1, -1}, {1, -1, -1, 1}},
     {{1, 1, -1, -1}, {1, -1, 1, -1}, {-1, 1, 1, -1}},
     {{1, 1, 1, -1}, {1, 1, -1, 1}, {1, -1, 1, 1}, {-1, 1, 1, 1}}};
-static int pilot_sign(int phy, int n, int path, int j, int symbol) {
+static int pilot_sign(const epd_spatial_plan *p, int path, int j, int symbol) {
+    static const int wide[5][6] = {
+        {1, 1, 1, -1, -1, 1},
+        {1, 1, -1, -1, -1, -1},
+        {1, 1, 1, -1, 1, 1},
+        {1, -1, 1, -1, -1, 1},
+        {-1, 1, 1, 1, -1, 1}
+    };
     static const int he[] = {1, 1, 1, -1, -1, 1, 1, 1};
     static const int polarity[] = {1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1};
-    if (phy == 4)
+    if (p->phy == 4)
         return he[(symbol + j) % 8] * polarity[symbol + 1];
-    return pilot_patterns[n - 1][path][(symbol + j) % 4] * polarity[symbol + 3];
+    if (p->data_fft == 128)
+        return wide[p->paths == 1 ? 0 : path + 1][(symbol + j) % 6] * polarity[symbol + 3];
+    return pilot_patterns[p->paths - 1][path][(symbol + j) % 4] * polarity[symbol + 3];
 }
 static int bin(int k, int size) { return (k + size) % size; }
 static Z code(int row, int col, int count) {
@@ -92,7 +125,7 @@ typedef struct {
 
 static void training(const epd_spatial_plan *p, const Z *fft, double noise, receiver *r, Z *measured) {
     int n = p->paths, size = p->training_fft, count = p->ltf_count, he = p->phy == 4;
-    int step = p->data_fft / size, edge = he ? (step == 4 ? 120 : 122) : 28;
+    int step = p->data_fft / size, edge = he ? (step == 4 ? 120 : 122) : size == 128 ? 58 : 28;
     const signed char *signs = size == 256 ? he_sign4 : size == 128 ? he_sign2 : he_sign1;
     Z matrix[8][8];
     for (int s = 0; s < n; s++)
@@ -103,7 +136,7 @@ static void training(const epd_spatial_plan *p, const Z *fft, double noise, rece
     for (int k = -edge; k <= edge; k += step) {
         if (!k)
             continue;
-        int sign = he ? signs[(k + edge) / step] : ht_sign[k + 28 - (k > 0)];
+        int sign = he ? signs[(k + edge) / step] : ht_training_sign(k, size);
         if (!sign)
             continue;
         int pilot = -1;
@@ -125,6 +158,11 @@ static void training(const epd_spatial_plan *p, const Z *fft, double noise, rece
     }
     for (int i = 0; i < p->data_fft * n; i++)
         measured[i] = r->h[i];
+    /* The upper HT40 half is rotated by j throughout the packet. Keep
+     * that rotation for equalization, remove it from the reported CSI. */
+    if (p->data_fft == 128)
+        for (int i = 2 * n; i < 59 * n; i++)
+            measured[i] = (Z){measured[i].im, -measured[i].re};
     r->noise = noise;
     if (!he)
         return;
@@ -228,8 +266,8 @@ static int phase(Z cross, double magnitude, double fraction, Z *rotation) {
 
 static int antenna_phase(const epd_spatial_plan *p, const receiver *r, const Z *y, int sym, Z *rotation,
                          Z *pilot_points) {
-    const int he = p->phy == 4, np = he ? 8 : 4;
-    const int *pilots = he ? he_pilots : ht_pilots;
+    const int *pilots;
+    int he = p->phy == 4, np = pilot_bins(p->data_fft, &pilots);
     Z cross = {0}, ratios[8];
     double magnitude = 0;
     int used = 0;
@@ -237,11 +275,11 @@ static int antenna_phase(const epd_spatial_plan *p, const receiver *r, const Z *
         int k = bin(pilots[j], p->data_fft);
         Z expected = {0};
         if (he)
-            expected = scale(r->pilot[j], pilot_sign(4, 1, 0, j, sym));
+            expected = scale(r->pilot[j], pilot_sign(p, 0, j, sym));
         else
             for (int s = 0; s < p->paths; s++)
                 expected =
-                    add(expected, scale(r->h[k * p->paths + s], pilot_sign(2, p->paths, s, j, sym)));
+                    add(expected, scale(r->h[k * p->paths + s], pilot_sign(p, s, j, sym)));
         ratios[j] = missing();
         if (!isfinite(expected.re))
             continue;
@@ -250,7 +288,7 @@ static int antenna_phase(const epd_spatial_plan *p, const receiver *r, const Z *
         magnitude += sqrt(power(z));
         used++;
         if (power(expected) > r->noise)
-            ratios[j] = scale(z, pilot_sign(p->phy, p->paths, 0, j, sym) / power(expected));
+            ratios[j] = scale(z, pilot_sign(p, 0, j, sym) / power(expected));
     }
     if (used < (he ? 6 : 3) || !phase(cross, magnitude, he ? .65 : .7, rotation))
         return 0;
@@ -266,6 +304,9 @@ int epd_spatial_decode(const epd_spatial_plan *p, int nr, int nsym, int alamouti
         (nsym && !symbols))
         return -1;
     const int n = p->paths, size = p->data_fft, he = p->phy == 4, streams = alamouti ? 1 : n;
+    const int *keys;
+    int np = pilot_bins(size, &keys);
+    int edge = he ? 122 : size == 128 ? 58 : 28;
     if (alamouti && (he || n != 2))
         return -1;
     int nt = p->training_fft * p->ltf_count, stride = nt + nsym * size;
@@ -299,8 +340,7 @@ int epd_spatial_decode(const epd_spatial_plan *p, int nr, int nsym, int alamouti
                 if (!rx[r].valid[half])
                     stats[1]++;
                 else {
-                    const int *keys = he ? he_pilots : ht_pilots;
-                    for (int j = 0; j < (he ? 8 : 4); j++) {
+                    for (int j = 0; j < np; j++) {
                         int k = bin(keys[j], size);
                         if (isfinite(pilots[k].re) && !isfinite(out[k * streams].re))
                             out[k * streams] = pilots[k];
@@ -313,15 +353,14 @@ int epd_spatial_decode(const epd_spatial_plan *p, int nr, int nsym, int alamouti
         if (usable < streams || (alamouti && !half))
             continue;
         int solved = 0;
-        for (int tone = he ? -122 : -28; tone <= (he ? 122 : 28); tone++) {
-            if (abs(tone) < (he ? 2 : 1))
+        for (int tone = -edge; tone <= edge; tone++) {
+            if (abs(tone) < (size == 64 ? 1 : 2))
                 continue;
             int k = bin(tone, size);
 
             int pilot = 0;
             if (he || alamouti) {
-                const int *keys = he ? he_pilots : ht_pilots;
-                for (int j = 0; j < (he ? 8 : 4); j++)
+                for (int j = 0; j < np; j++)
                     if (keys[j] == tone)
                         pilot = 1;
                 if (pilot)
@@ -369,16 +408,16 @@ int epd_spatial_decode(const epd_spatial_plan *p, int nr, int nsym, int alamouti
             Z cross = {0}, rot;
             double magnitude = 0;
             int count = 0;
-            for (int j = 0; j < 4; j++)
+            for (int j = 0; j < np; j++)
                 for (int s = 0; s < n; s++) {
-                    Z z = out[bin(ht_pilots[j], size) * n + s];
+                    Z z = out[bin(keys[j], size) * n + s];
                     if (!isfinite(z.re))
                         continue;
-                    cross = add(cross, scale(z, pilot_sign(2, n, s, j, sym)));
+                    cross = add(cross, scale(z, pilot_sign(p, s, j, sym)));
                     magnitude += sqrt(power(z));
                     count++;
                 }
-            if (count < 3 * n || !phase(cross, magnitude, .7, &rot)) {
+            if (count < (np - 1) * n || !phase(cross, magnitude, .7, &rot)) {
                 clear_bins(out, size * n);
                 stats[1]++;
             } else
