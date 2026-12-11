@@ -24,7 +24,8 @@ typedef struct {
     bool dsss_pbcc;
     int16_t i[MAX_WORDS], q[MAX_WORDS];
     cf cck_samples[4096];
-    uint8_t trace[MAX_BITS][64], bits[MAX_BITS];
+    uint32_t trace[MAX_BITS][2];
+    uint8_t bits[MAX_BITS];
     int16_t llr[MAX_BITS * 2];
     int32_t symbols_i[MAX_WORDS / 20 + 1], symbols_q[MAX_WORDS / 20 + 1];
     uint8_t serial[MAX_WORDS / 10 + 16], decoded[MAX_WORDS / 10 + 16];
@@ -86,27 +87,36 @@ static void symbol(workspace_t *w, unsigned start, unsigned origin, float omega,
 }
 
 static void viterbi(workspace_t *w, unsigned count, bool terminated) {
-    int32_t metric[64], next[64];
+    int32_t rows[2][64];
+    int32_t *metric = rows[0], *next = rows[1];
     for (unsigned s = 0; s < 64; s++)
         metric[s] = s ? -100000000 : 0;
-    /* The two predecessors differ only in bit 6. Both generators include
-     * that bit, so their branch metrics are exact opposites. Precompute the
-     * four possible scores once per bit instead of repeated parity calls. */
-    static const uint8_t outputs[64] = {0, 3, 2, 1, 3, 0, 1, 2, 3, 0, 1, 2, 0, 3, 2, 1,
-                                        0, 3, 2, 1, 3, 0, 1, 2, 3, 0, 1, 2, 0, 3, 2, 1,
-                                        1, 2, 3, 0, 2, 1, 0, 3, 2, 1, 0, 3, 1, 2, 3, 0,
-                                        1, 2, 3, 0, 2, 1, 0, 3, 2, 1, 0, 3, 1, 2, 3, 0};
+    /* Both generator polynomials include the oldest and newest bits.
+     * Each predecessor pair therefore uses one branch score and its
+     * negative, with opposite signs for even and odd successors. */
+    static const uint8_t outputs[32] = {
+        0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 3, 1, 0, 2,
+        1, 3, 2, 0, 2, 0, 1, 3, 1, 3, 2, 0, 2, 0, 1, 3};
     for (unsigned n = 0; n < count; n++) {
         int a = w->llr[n * 2], b = w->llr[n * 2 + 1];
         const int scores[4] = {-a - b, a - b, -a + b, a + b};
-        for (unsigned s = 0; s < 64; s++) {
-            unsigned p = s >> 1;
-            int score = scores[outputs[s]];
-            bool high = metric[p | 32] - score > metric[p] + score;
-            w->trace[n][s] = p | (high ? 32 : 0);
-            next[s] = high ? metric[p | 32] - score : metric[p] + score;
+        /* One decision bit per state selects the predecessor's high bit. */
+        uint32_t even_mask = 0, odd_mask = 0;
+        for (unsigned p = 0; p < 32; p++) {
+            int score = scores[outputs[p]];
+            int low = metric[p], high = metric[p + 32];
+            int even = high - score > low + score;
+            int odd = high + score > low - score;
+            next[2 * p] = even ? high - score : low + score;
+            next[2 * p + 1] = odd ? high + score : low - score;
+            even_mask |= (uint32_t)even << p;
+            odd_mask |= (uint32_t)odd << p;
         }
-        memcpy(metric, next, sizeof(metric));
+        w->trace[n][0] = even_mask;
+        w->trace[n][1] = odd_mask;
+        int32_t *previous = metric;
+        metric = next;
+        next = previous;
     }
     unsigned state = 0;
     if (!terminated)
@@ -115,7 +125,9 @@ static void viterbi(workspace_t *w, unsigned count, bool terminated) {
                 state = s;
     for (unsigned n = count; n--;) {
         w->bits[n] = state & 1;
-        state = w->trace[n][state];
+        uint32_t decisions = w->trace[n][state & 1];
+        state >>= 1;
+        state |= ((decisions >> state) & 1u) << 5;
     }
 }
 
@@ -538,7 +550,9 @@ static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
         }
         float real_energy = 0, rotated_energy = 0;
         for (unsigned n = 0; n < 2; n++) {
-            equalized(w, t + 224 + 80 * n, t, omega, &channel, n + 1, bins, weights);
+            // The possible repeated L-SIG above is also the first HT-SIG symbol.
+            if (n == 1)
+                equalized(w, t + 304, t, omega, &channel, 2, bins, weights);
             for (int k = -26; k <= 26; k++) {
                 if (!k || k == -21 || k == -7 || k == 7 || k == 21)
                     continue;
@@ -549,19 +563,21 @@ static bool ofdm_header(workspace_t *w, unsigned count, unsigned t, float omega,
             bpsk_soft(bins, weights, true, soft);
             deinterleave(soft, w->llr + 48 * n, 48, 1);
         }
-        viterbi(w, 48, true);
-        /* CRC alone can accidentally match a legacy payload. HT-SIG must
-         * also exhibit its rotated BPSK modulation and a defined MCS. */
-        if (rotated_energy > 2 * real_energy && bit_value(w->bits, 7) <= 76 && w->bits[26] &&
-            ht_crc(w->bits)) {
-            p->phy = EPD_WIFI_PHY_HT;
-            p->mcs = bit_value(w->bits, 7);
-            p->stbc = bit_value(w->bits + 28, 2);
-            p->length_bytes = bit_value(w->bits + 8, 16);
-            p->prefix_length = 6;
-            for (unsigned n = 0; n < 6; n++)
-                p->prefix[n] = bit_value(w->bits + n * 8, 8);
-            return true;
+        /* Check the rotated BPSK modulation before decoding HT-SIG.
+         * Its short CRC alone can accidentally match a legacy payload. */
+        if (rotated_energy > 2 * real_energy) {
+            viterbi(w, 48, true);
+            if (bit_value(w->bits, 7) <= 76 && w->bits[26] &&
+                ht_crc(w->bits)) {
+                p->phy = EPD_WIFI_PHY_HT;
+                p->mcs = bit_value(w->bits, 7);
+                p->stbc = bit_value(w->bits + 28, 2);
+                p->length_bytes = bit_value(w->bits + 8, 16);
+                p->prefix_length = 6;
+                for (unsigned n = 0; n < 6; n++)
+                    p->prefix[n] = bit_value(w->bits + n * 8, 8);
+                return true;
+            }
         }
     }
     if (w->extended_only) return false;
@@ -603,14 +619,15 @@ bool epd_wifi_decode_ofdm(const float *symbols, unsigned count, void *scratch,
 }
 
 static float ltf_score(workspace_t *w, unsigned t, int64_t e) {
-    int64_t r = 0, i = 0, reference_energy = 0;
+    // 64 pairs of signed 10-bit samples and Q8 coefficients fit in int32.
+    int32_t r = 0, i = 0, reference_energy = 0;
     for (unsigned n = 0; n < 64; n++) {
         r += (int32_t)w->i[t + n] * wifi_ltf_i[n] + (int32_t)w->q[t + n] * wifi_ltf_q[n];
         i += (int32_t)w->q[t + n] * wifi_ltf_i[n] - (int32_t)w->i[t + n] * wifi_ltf_q[n];
         reference_energy +=
             (int32_t)wifi_ltf_i[n] * wifi_ltf_i[n] + (int32_t)wifi_ltf_q[n] * wifi_ltf_q[n];
     }
-    return e > 0 ? (float)(r * r + i * i) / ((float)e * reference_energy) : 0;
+    return e > 0 ? (float)((int64_t)r * r + (int64_t)i * i) / ((float)e * reference_energy) : 0;
 }
 
 static bool ofdm(workspace_t *w, unsigned count, epd_wifi_packet_t *packet) {
@@ -1086,7 +1103,9 @@ static bool qualify(const uint32_t *ring, uint32_t capacity, uint32_t offset, ui
     w->extended_only = extended_only;
     *packet = (epd_wifi_packet_t){0};
     for (unsigned n = 0; n < words; n++) {
-        uint32_t raw = ring[(offset + n) % capacity];
+        uint32_t raw = ring[offset++];
+        if (offset == capacity)
+            offset = 0;
         int i = raw & 1023, q = (raw >> 10) & 1023;
         if (i & 512)
             i -= 1024;
