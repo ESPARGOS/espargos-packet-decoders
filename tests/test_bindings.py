@@ -32,7 +32,7 @@ class BindingTests(unittest.TestCase):
         for secondary, sign in ((1, -1), (2, 1)):
             for tone in (-26, 0, 26):
                 wanted = 100 * np.exp(2j*np.pi*tone*n/128)
-                x = wanted*np.exp(sign*.5j*np.pi*n) + 300*np.exp(-sign*.5j*np.pi*n)
+                x = 40 - 60j + wanted*np.exp(sign*.5j*np.pi*n) + 300*np.exp(-sign*.5j*np.pi*n)
                 pack = lambda y: np.rint(y).astype('i4') & 1023
                 raw = (pack(x.real) | (pack(-x.imag) << 10)).astype('u4')
                 out = np.frombuffer(primary20(raw, secondary), dtype='i4')

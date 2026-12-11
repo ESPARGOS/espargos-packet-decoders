@@ -44,6 +44,16 @@ bool epd_wifi_primary20(const uint32_t *iq, unsigned words, int secondary, uint3
      * inputs have opposite rotations, so each pair costs one real
      * multiply per component. The tap stores conjugated IQ. */
     static const int16_t taps[] = {10386, 3347, 1875, 1206, 813, 553, 371, 241, 149, 85, 43, 17};
+    /* Receiver DC falls exactly at the half-band cutoff. Mixing moves it
+     * to Nyquist, where it can dominate weak Barker training. Symmetric
+     * differences already reject DC, so only the center tap needs correction. */
+    int32_t sum_i = 0, sum_q = 0;
+    for (unsigned n = 0; n < words; n++) {
+        sum_i += (int)((iq[n] & 1023) ^ 512) - 512;
+        sum_q += (int)(((iq[n] >> 10) & 1023) ^ 512) - 512;
+    }
+    int dc_i = (int64_t)sum_i * 16384 / words;
+    int dc_q = (int64_t)sum_q * 16384 / words;
     int direction = secondary == 1 ? 1 : -1;
     for (unsigned n = 0; n < words; n += 2) {
         int i = 16384 * ((int)((iq[n] & 1023) ^ 512) - 512);
@@ -56,7 +66,7 @@ bool epd_wifi_primary20(const uint32_t *iq, unsigned words, int secondary, uint3
             q += taps[j] * ((int)((a & 1023) ^ 512) - (int)((b & 1023) ^ 512)) * direction;
         }
         int sign = n & 2 ? -1 : 1;
-        out[n / 2] = pack_adc(sign * i) | (pack_adc(sign * q) << 10);
+        out[n / 2] = pack_adc(sign * (i - dc_i)) | (pack_adc(sign * (q - dc_q)) << 10);
     }
     return true;
 }
