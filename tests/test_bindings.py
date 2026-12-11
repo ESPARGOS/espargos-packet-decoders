@@ -19,6 +19,13 @@ from ble_waveforms import coded_waveform
 from test_wifi_qualify import colored_ofdm_iq
 
 class BindingTests(unittest.TestCase):
+    def test_barker_at_capture_edge(self):
+        iq = np.fromfile(ROOT/'tests/fixtures/wifi_barker_dc.bin', dtype='<u4')
+        for hint in (0, 8, 9):
+            result = wifi(iq, stage='native_dsss', training_hint=hint)
+            self.assertIsNotNone(result)
+            self.assertEqual(result, wifi(iq, stage='native_dsss', training_hint=hint+20))
+
     def test_primary_channel(self):
         # A stronger signal in the opposite half must not alias into the passband.
         n = np.arange(2048)

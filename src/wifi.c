@@ -1185,7 +1185,10 @@ bool epd_wifi_qualify_native(const uint32_t *samples, uint32_t words, bool dsss,
         packet->frame_start = packet->training_start >= 192 ? packet->training_start - 192 : UINT16_MAX;
         return true;
     }
-    if (!samples || !scratch || !packet || words > MAX_WORDS || training_hint < 10 ||
+    /* SYNC repeats once per microsecond. If the +/-10 sample chip-phase
+     * search would cross the start of the capture, use the next symbol. */
+    if (training_hint >= 0 && training_hint < 10) training_hint += 20;
+    if (!samples || !scratch || !packet || words > MAX_WORDS || training_hint < 0 ||
         (uint32_t)training_hint + 250 > words)
         return false;
     unsigned symbols = (words - training_hint - 10) / 20;
