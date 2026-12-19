@@ -167,28 +167,3 @@ results. `tools/wifi_ppdu.py` contains the WiFi waveform generator.
 ## License
 
 LGPL-3.0-or-later. See `COPYING.LESSER` and `COPYING`.
-
-### 802.11ax signaling
-
-HE SU HE-SIG-A is decoded from 20 MSa/s IQ or equalized pre-HE OFDM symbols.
-A validated result has `phy=4`, `mcs`, `stbc`, and a seven-byte packed HE-SIG-A
-`prefix` (52 bits, LSB first). Python/JavaScript additionally return `he` with
-bandwidth, spatial/space-time stream counts, LTF size, guard interval, BSS color,
-DCM, Doppler and LDPC indicators. All one-to-eight stream counts and MCS 0–11
-can be reported. Illegal STBC/DCM stream combinations are rejected. The joint
-DCM/STBC encoding for 4x HE-LTF with 0.8 µs GI is exposed with both actual
-features disabled and the correct spatial stream count. `length_bytes` and `rate_half_mbps` are zero: L-SIG LENGTH
-encodes protection time, not HE PSDU length. `duration_us` is that legacy
-protection duration. Header CRC validation does not assert payload FCS validity.
-
-HE payload FEC/MAC decoding is not implemented here. MU, TB and ER SU formats,
-and incomplete or invalid HE-SIG-A, retain the generic extended-OFDM result.
-The browser and Python SDK use the same host-side spatial decoder for HT20,
-HT40 and HE SU20. Call `epd_spatial_layout` for the training and payload FFT
-windows relative to the first legacy LTF. Pass the aligned receiver spectra
-to `epd_spatial_decode` to recover measured per-path CSI and up to eight
-payload symbols. CSI remains available with a single receive antenna.
-Separating independent payload streams requires enough independent receive
-channels. The sensor build includes only the single-receiver packet decoder.
-`tools/wifi_he.py` generates signaling/training and known uncoded payload
-symbols for demodulation tests; those payloads are not valid MAC frames.
